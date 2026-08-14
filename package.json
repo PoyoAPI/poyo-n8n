@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-poyo",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Official n8n community nodes for the PoYo AI model API",
   "license": "MIT",
   "homepage": "https://github.com/PoyoAPI/poyo-n8n#readme",
@@ -16,8 +16,9 @@
   "author": { "name": "PoYo AI", "email": "support@poyo.ai" },
   "repository": {
     "type": "git",
-    "url": "https://github.com/PoyoAPI/poyo-n8n.git"
+    "url": "git+https://github.com/PoyoAPI/poyo-n8n.git"
   },
+  "publishConfig": { "access": "public" },
   "scripts": {
     "build": "n8n-node build",
     "dev": "n8n-node dev",
