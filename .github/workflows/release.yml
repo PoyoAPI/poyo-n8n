@@ -28,6 +28,10 @@ jobs:
       - run: npm test
       - run: npm run lint
       - run: npm run build
-      - run: npm publish --provenance --access public
+      - name: Release
+        shell: bash
+        run: |
+          npm config set //registry.npmjs.org/:_authToken "$NPM_TOKEN"
+          npm run release
         env:
-          NODE_AUTH_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
