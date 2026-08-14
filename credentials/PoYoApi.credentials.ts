@@ -16,7 +16,7 @@ export class PoYoApi implements ICredentialType {
 		dark: 'file:../nodes/PoYo/poyo.dark.svg',
 	};
 
-	documentationUrl = 'https://github.com/poyo-ai/poyo-n8n#readme';
+	documentationUrl = 'https://github.com/PoyoAPI/poyo-n8n#readme';
 
 	properties: INodeProperties[] = [
 		{
