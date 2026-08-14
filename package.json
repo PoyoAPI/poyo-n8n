@@ -1,0 +1,47 @@
+{
+  "name": "n8n-nodes-poyo",
+  "version": "0.1.0",
+  "description": "Official n8n community nodes for the PoYo AI model API",
+  "license": "MIT",
+  "homepage": "https://github.com/poyo-ai/poyo-n8n#readme",
+  "keywords": [
+    "n8n-community-node-package",
+    "n8n",
+    "poyo",
+    "ai",
+    "image",
+    "video",
+    "audio"
+  ],
+  "author": { "name": "PoYo AI", "email": "support@poyo.ai" },
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/poyo-ai/poyo-n8n.git"
+  },
+  "scripts": {
+    "build": "n8n-node build",
+    "dev": "n8n-node dev",
+    "lint": "n8n-node lint",
+    "lint:fix": "n8n-node lint --fix",
+    "test": "vitest run",
+    "test:watch": "vitest",
+    "prepublishOnly": "npm run test && n8n-node prerelease"
+  },
+  "files": ["dist/credentials", "dist/nodes", "dist/package.json", "workflows"],
+  "n8n": {
+    "n8nNodesApiVersion": 1,
+    "strict": true,
+    "credentials": ["dist/credentials/PoYoApi.credentials.js"],
+    "nodes": ["dist/nodes/PoYo/PoYo.node.js"]
+  },
+  "devDependencies": {
+    "@n8n/node-cli": "0.43.3",
+    "@types/node": "22.15.3",
+    "eslint": "9.39.4",
+    "prettier": "3.8.3",
+    "typescript": "5.9.3",
+    "vitest": "3.2.4"
+  },
+  "peerDependencies": { "n8n-workflow": "*" },
+  "engines": { "node": ">=20.19" }
+}
