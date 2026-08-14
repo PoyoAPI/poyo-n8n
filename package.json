@@ -1,6 +1,6 @@
 {
   "name": "n8n-nodes-poyo",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Official n8n community nodes for the PoYo AI model API",
   "license": "MIT",
   "homepage": "https://github.com/PoyoAPI/poyo-n8n#readme",
@@ -23,6 +23,7 @@
     "dev": "n8n-node dev",
     "lint": "n8n-node lint",
     "lint:fix": "n8n-node lint --fix",
+    "release": "n8n-node release",
     "test": "vitest run",
     "test:watch": "vitest",
     "prepublishOnly": "npm run test && n8n-node prerelease"
@@ -40,6 +41,7 @@
     "eslint": "9.39.4",
     "ignore": "7.0.6",
     "prettier": "3.8.3",
+    "release-it": "20.2.0",
     "typescript": "5.9.3",
     "vitest": "3.2.4"
   },
