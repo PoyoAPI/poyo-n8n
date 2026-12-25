@@ -14,7 +14,7 @@
         "resource": "jobs",
         "operation": "runWait",
         "inputMode": "generic",
-        "model": "replace-with-model-id",
+        "model": {"__rl": true, "mode": "id", "value": "gpt-image-2"},
         "inputJson": "{\"prompt\":\"A cinematic sunrise over the ocean\"}",
         "pollInterval": 3,
         "timeoutSeconds": 3600
@@ -22,7 +22,7 @@
       "id": "poyo-run",
       "name": "PoYo Run and Wait",
       "type": "n8n-nodes-poyo.poYo",
-      "typeVersion": 1,
+      "typeVersion": 1.1,
       "position": [260, 0]
     }
   ],

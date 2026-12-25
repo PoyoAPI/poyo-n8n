@@ -2,126 +2,32 @@ import { randomUUID } from 'node:crypto';
 import type {
 	IDataObject,
 	IExecuteFunctions,
-	IHttpRequestMethods,
-	IHttpRequestOptions,
 	ILoadOptionsFunctions,
 	INodeExecutionData,
 	INodePropertyOptions,
+	INodeListSearchResult,
+	INodeProperties,
 	INodeType,
 	INodeTypeDescription,
-	JsonObject,
 } from 'n8n-workflow';
-import { NodeApiError, NodeConnectionTypes, NodeOperationError, sleep } from 'n8n-workflow';
+import { NodeApiError, NodeConnectionTypes, NodeOperationError } from 'n8n-workflow';
 import {
 	buildGenerateInput,
 	encodeModelPath,
-	isWaitingStatus,
 	parseJsonObject,
-	poYoApiRequest,
-	taskStatus,
 	unwrapData,
 	verifyWebhookSignature,
+	validateUrl,
 } from './GenericFunctions';
 
-function errorStatusCode(error: unknown): number {
-	if (!error || typeof error !== 'object') return 0;
-	const candidate = error as {
-		statusCode?: number;
-		httpCode?: number;
-		response?: { status?: number };
-	};
-	return Number(candidate.statusCode || candidate.httpCode || candidate.response?.status || 0);
-}
+import { getCatalogModels, getTask, requestWithRetry, waitForTask } from './Requests';
+import { buildChatRequest, getModelId, matchesModel, sunoModels, validateInput } from './Models';
+import { modelFields, modelFilters, outputProperties, projectOutput } from './Properties';
 
-async function requestWithRetry(
-	context: IExecuteFunctions,
-	method: IHttpRequestMethods,
-	path: string,
-	options: Partial<IHttpRequestOptions> = {},
-): Promise<unknown> {
-	let lastError: unknown;
-	for (let attempt = 0; attempt < 3; attempt++) {
-		try {
-			return await poYoApiRequest.call(context, method, path, options);
-		} catch (error) {
-			lastError = error;
-			const statusCode = errorStatusCode(error);
-			const isNonRetryableClientError =
-				statusCode >= 400 && statusCode < 500 && statusCode !== 429;
-			if (attempt === 2 || isNonRetryableClientError) {
-				throw new NodeApiError(context.getNode(), error as JsonObject);
-			}
-			await sleep(1000 * 2 ** attempt);
-		}
-	}
-	throw new NodeApiError(context.getNode(), lastError as JsonObject);
-}
-
-async function getCatalogModels(
-	context: IExecuteFunctions | ILoadOptionsFunctions,
-	returnAll = true,
-	limit = 100,
-	query = '',
-	category = '',
-): Promise<IDataObject[]> {
-	const models: IDataObject[] = [];
-	let cursor = '';
-	for (let pageNumber = 0; pageNumber < 20; pageNumber++) {
-		const qs: IDataObject = { limit: Math.min(100, Math.max(1, limit)) };
-		if (cursor) qs.cursor = cursor;
-		if (query) qs.q = query;
-		if (category) qs.category = category;
-		const response = unwrapData(
-			await poYoApiRequest.call(context, 'GET', '/v1/catalog/models', { qs }),
-		);
-		const items = Array.isArray(response.items) ? (response.items as IDataObject[]) : [];
-		models.push(...items);
-		cursor = String(response.next_cursor || '');
-		if (!returnAll || !cursor || models.length >= limit) break;
-	}
-	return returnAll ? models : models.slice(0, limit);
-}
-
-async function waitForTask(
-	context: IExecuteFunctions,
-	taskId: string,
-	pollIntervalSeconds: number,
-	timeoutSeconds: number,
-): Promise<IDataObject> {
-	const startedAt = Date.now();
-	while (true) {
-		const response = await requestWithRetry(
-			context,
-			'GET',
-			`/api/generate/status/${encodeURIComponent(taskId)}`,
-		);
-		const task = unwrapData(response);
-		const status = taskStatus(task);
-		if (status === 'finished') return task;
-		if (status === 'failed') {
-			throw new NodeOperationError(
-				context.getNode(),
-				String(task.error_message || `PoYo task ${taskId} failed`),
-			);
-		}
-		if (!isWaitingStatus(status)) {
-			throw new NodeOperationError(
-				context.getNode(),
-				`Unexpected PoYo task status: ${status || '(empty)'}`,
-			);
-		}
-		if (Date.now() - startedAt >= timeoutSeconds * 1000) {
-			throw new NodeOperationError(context.getNode(), `Timed out waiting for PoYo task ${taskId}`);
-		}
-		await sleep(pollIntervalSeconds * 1000);
-	}
-}
-
-function multipartFileBody(options: {
-	buffer: Buffer;
-	fileName: string;
-	mimeType: string;
-}): { body: Buffer; contentType: string } {
+function multipartFileBody(options: { buffer: Buffer; fileName: string; mimeType: string }): {
+	body: Buffer;
+	contentType: string;
+} {
 	const boundary = `----poyo-n8n-${randomUUID()}`;
 	const safeName = options.fileName.replace(/["\r\n]/g, '_');
 	const prefix = Buffer.from(
@@ -154,16 +60,31 @@ async function verifyConfiguredWebhook(
 	});
 }
 
-function modelMatchesMode(model: IDataObject, mode: string): boolean {
-	if (mode === 'generic') return true;
-	const searchable = `${String(model.service_type || '')} ${String(model.category || '')}`.toLowerCase();
-	if (mode === 'image') return searchable.includes('image') || searchable.includes('img');
-	if (mode === 'video') return searchable.includes('video') || searchable.includes('vid');
-	if (mode === 'audio') return searchable.includes('audio') || searchable.includes('music');
-	return true;
+async function listModels(
+	context: ILoadOptionsFunctions,
+	query = '',
+): Promise<INodePropertyOptions[]> {
+	const resource = String(context.getCurrentNodeParameter('resource'));
+	const mode =
+		resource === 'chat'
+			? String(context.getCurrentNodeParameter('protocol') || 'openai-chat')
+			: resource === 'jobs'
+				? String(context.getCurrentNodeParameter('inputMode') || 'generic')
+				: '';
+	const models = await getCatalogModels(context, true, 100, query);
+	return models
+		.filter((model) => model.model_id && matchesModel(model, resource, mode))
+		.map((model) => ({
+			name: model.title
+				? `${String(model.title)} (${String(model.model_id)})`
+				: String(model.model_id),
+			value: String(model.model_id),
+			description: String(model.description || ''),
+		}))
+		.sort((a, b) => a.name.localeCompare(b.name));
 }
 
-function jobProperties() {
+function jobProperties(): INodeProperties[] {
 	return [
 		{
 			displayName: 'Operation',
@@ -172,16 +93,37 @@ function jobProperties() {
 			noDataExpression: true,
 			displayOptions: { show: { resource: ['jobs'] } },
 			options: [
-				{ name: 'Get Status', value: 'getStatus', action: 'Get a task status' },
-				{ name: 'Run and Wait', value: 'runWait', action: 'Run a model and wait' },
-				{ name: 'Submit', value: 'submit', action: 'Submit a model task' },
-				{ name: 'Wait Until Done', value: 'wait', action: 'Wait for a task' },
+				{
+					name: 'Get Status',
+					value: 'getStatus',
+					action: 'Get job status',
+					description: 'Retrieve the current job status without waiting',
+				},
+				{
+					name: 'Run and Wait',
+					value: 'runWait',
+					action: 'Run job and wait',
+					description: 'Submit a job and return the completed result',
+				},
+				{
+					name: 'Submit',
+					value: 'submit',
+					action: 'Submit job',
+					description: 'Start a job and return its task ID',
+				},
+				{
+					name: 'Wait Until Done',
+					value: 'wait',
+					action: 'Wait for job',
+					description: 'Poll a submitted job until it finishes',
+				},
 			],
 			default: 'runWait',
 		},
 		{
 			displayName: 'Input Mode',
 			name: 'inputMode',
+			required: true,
 			type: 'options' as const,
 			displayOptions: { show: { resource: ['jobs'], operation: ['submit', 'runWait'] } },
 			options: [
@@ -189,24 +131,12 @@ function jobProperties() {
 				{ name: 'Image', value: 'image' },
 				{ name: 'Video', value: 'video' },
 				{ name: 'Audio', value: 'audio' },
+				{ name: '3D', value: '3d' },
+				{ name: 'AI Tools', value: 'tools' },
 			],
 			default: 'generic',
 		},
-		{
-			displayName: 'Model Name or ID',
-			name: 'model',
-			type: 'options' as const,
-			typeOptions: { loadOptionsMethod: 'getModels' },
-			displayOptions: {
-				show: {
-					resource: ['jobs'],
-					operation: ['submit', 'runWait'],
-				},
-			},
-			default: '',
-			required: true,
-			description: 'Choose from the live catalog or use an expression with a model ID',
-		},
+		...modelFields('jobs', ['submit', 'runWait']),
 		{
 			displayName: 'Prompt',
 			name: 'prompt',
@@ -216,7 +146,7 @@ function jobProperties() {
 				show: {
 					resource: ['jobs'],
 					operation: ['submit', 'runWait'],
-					inputMode: ['image', 'video', 'audio'],
+					inputMode: ['image', 'video', 'audio', '3d', 'tools'],
 				},
 			},
 			default: '',
@@ -229,7 +159,7 @@ function jobProperties() {
 				show: {
 					resource: ['jobs'],
 					operation: ['submit', 'runWait'],
-					inputMode: ['image', 'video', 'audio'],
+					inputMode: ['image', 'video', 'audio', '3d', 'tools'],
 				},
 			},
 			default: 'image_urls',
@@ -244,7 +174,7 @@ function jobProperties() {
 				show: {
 					resource: ['jobs'],
 					operation: ['submit', 'runWait'],
-					inputMode: ['image', 'video', 'audio'],
+					inputMode: ['image', 'video', 'audio', '3d', 'tools'],
 				},
 			},
 			default: '',
@@ -262,9 +192,23 @@ function jobProperties() {
 		{
 			displayName: 'Callback URL',
 			name: 'callbackUrl',
+			placeholder: 'e.g. https://example.com/webhook/poyo',
 			type: 'string' as const,
 			displayOptions: { show: { resource: ['jobs'], operation: ['submit'] } },
 			default: '',
+		},
+		{
+			displayName: 'Result Endpoint',
+			name: 'resultEndpoint',
+			type: 'options',
+			required: true,
+			default: 'standard',
+			displayOptions: { show: { resource: ['jobs'], operation: ['getStatus', 'wait'] } },
+			options: [
+				{ name: 'Task Status', value: 'standard' },
+				{ name: 'Suno Music Detail', value: 'music' },
+			],
+			description: 'Choose Suno Music Detail for a Suno task ID',
 		},
 		{
 			displayName: 'Task ID',
@@ -280,11 +224,13 @@ function jobProperties() {
 			type: 'string' as const,
 			displayOptions: { show: { resource: ['jobs'], operation: ['submit', 'runWait'] } },
 			default: '',
-			description: 'Leave empty to generate a unique key for this item execution',
+			description:
+				'Leave empty to generate a unique request key. Check task history before resubmitting.',
 		},
 		{
 			displayName: 'Poll Interval (Seconds)',
 			name: 'pollInterval',
+			required: true,
 			type: 'number' as const,
 			displayOptions: { show: { resource: ['jobs'], operation: ['runWait', 'wait'] } },
 			default: 3,
@@ -293,6 +239,7 @@ function jobProperties() {
 		{
 			displayName: 'Timeout (Seconds)',
 			name: 'timeoutSeconds',
+			required: true,
 			type: 'number' as const,
 			displayOptions: { show: { resource: ['jobs'], operation: ['runWait', 'wait'] } },
 			default: 3600,
@@ -307,7 +254,15 @@ export class PoYo implements INodeType {
 		name: 'poYo',
 		icon: { light: 'file:poyo.svg', dark: 'file:poyo.dark.svg' },
 		group: ['input'],
-		version: 1,
+		version: [1, 1.1],
+		codex: {
+			categories: ['AI'],
+			subcategories: { AI: ['Root Nodes'] },
+			resources: {
+				primaryDocumentation: [{ url: 'https://github.com/PoyoAPI/poyo-n8n#readme' }],
+				credentialDocumentation: [{ url: 'https://docs.poyo.ai/integrations/n8n' }],
+			},
+		},
 		subtitle: '={{$parameter["operation"] + ": " + $parameter["resource"]}}',
 		description: 'Use the PoYo AI model catalog, generation jobs, files, and chat APIs',
 		defaults: { name: 'PoYo' },
@@ -337,7 +292,14 @@ export class PoYo implements INodeType {
 				type: 'options',
 				noDataExpression: true,
 				displayOptions: { show: { resource: ['account'] } },
-				options: [{ name: 'Get Balance', value: 'getBalance', action: 'Get account balance' }],
+				options: [
+					{
+						name: 'Get Balance',
+						value: 'getBalance',
+						action: 'Get account balance',
+						description: 'Retrieve the available credits for the account',
+					},
+				],
 				default: 'getBalance',
 			},
 			{
@@ -347,36 +309,23 @@ export class PoYo implements INodeType {
 				noDataExpression: true,
 				displayOptions: { show: { resource: ['models'] } },
 				options: [
-					{ name: 'Get', value: 'get', action: 'Get a model schema' },
-					{ name: 'List', value: 'list', action: 'List models' },
+					{
+						name: 'Get',
+						value: 'get',
+						action: 'Get model schema',
+						description: 'Retrieve model inputs and examples',
+					},
+					{
+						name: 'Get Many',
+						value: 'list',
+						action: 'Get many models',
+						description: 'Find models by category or search query',
+					},
 				],
 				default: 'list',
 			},
-			{
-				displayName: 'Model Name or ID',
-				name: 'model',
-				type: 'options',
-				typeOptions: { loadOptionsMethod: 'getModels' },
-				displayOptions: { show: { resource: ['models'], operation: ['get'] } },
-				default: '',
-				required: true,
-				description:
-					'Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>',
-			},
-			{
-				displayName: 'Category',
-				name: 'category',
-				type: 'string',
-				displayOptions: { show: { resource: ['models'], operation: ['list'] } },
-				default: '',
-			},
-			{
-				displayName: 'Search Query',
-				name: 'query',
-				type: 'string',
-				displayOptions: { show: { resource: ['models'], operation: ['list'] } },
-				default: '',
-			},
+			...modelFields('models', ['get']),
+			...modelFilters,
 			{
 				displayName: 'Return All',
 				name: 'returnAll',
@@ -404,8 +353,18 @@ export class PoYo implements INodeType {
 				noDataExpression: true,
 				displayOptions: { show: { resource: ['files'] } },
 				options: [
-					{ name: 'Download', value: 'download', action: 'Download a file' },
-					{ name: 'Upload Binary', value: 'upload', action: 'Upload a binary file' },
+					{
+						name: 'Download',
+						value: 'download',
+						action: 'Download file',
+						description: 'Save a file from a result URL as binary data',
+					},
+					{
+						name: 'Upload Binary',
+						value: 'upload',
+						action: 'Upload binary file',
+						description: 'Upload a binary file to PoYo',
+					},
 				],
 				default: 'upload',
 			},
@@ -419,13 +378,13 @@ export class PoYo implements INodeType {
 			},
 			{
 				displayName: 'File URL',
+				placeholder: 'e.g. https://example.com/image.png',
 				name: 'fileUrl',
 				type: 'string',
 				displayOptions: { show: { resource: ['files'], operation: ['download'] } },
 				default: '',
 				required: true,
-				description:
-					'Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>',
+				description: 'Public HTTP or HTTPS URL from the task result',
 			},
 			{
 				displayName: 'Output Binary Field',
@@ -438,6 +397,7 @@ export class PoYo implements INodeType {
 			{
 				displayName: 'File Name',
 				name: 'fileName',
+				required: true,
 				type: 'string',
 				displayOptions: { show: { resource: ['files'], operation: ['download'] } },
 				default: 'poyo-result',
@@ -449,24 +409,19 @@ export class PoYo implements INodeType {
 				noDataExpression: true,
 				displayOptions: { show: { resource: ['chat'] } },
 				options: [
-					{ name: 'Create Completion', value: 'create', action: 'Create a chat completion' },
+					{
+						name: 'Create Completion',
+						value: 'create',
+						action: 'Create chat completion',
+						description: 'Send a non-streaming chat request',
+					},
 				],
 				default: 'create',
 			},
 			{
-				displayName: 'Model Name or ID',
-				name: 'model',
-				type: 'options',
-				typeOptions: { loadOptionsMethod: 'getModels' },
-				displayOptions: { show: { resource: ['chat'] } },
-				default: '',
-				required: true,
-				description:
-					'Choose from the list, or specify an ID using an <a href="https://docs.n8n.io/code/expressions/">expression</a>',
-			},
-			{
 				displayName: 'Protocol',
 				name: 'protocol',
+				required: true,
 				type: 'options',
 				displayOptions: { show: { resource: ['chat'] } },
 				options: [
@@ -477,8 +432,11 @@ export class PoYo implements INodeType {
 				],
 				default: 'openai-chat',
 			},
+			...modelFields('chat'),
 			{
 				displayName: 'Request JSON',
+				description:
+					"Use 'messages' for Chat or Anthropic, 'input' for Responses and 'contents' for Gemini. The node sets the model and disables streaming.",
 				name: 'chatInputJson',
 				type: 'json',
 				displayOptions: { show: { resource: ['chat'] } },
@@ -492,7 +450,12 @@ export class PoYo implements INodeType {
 				noDataExpression: true,
 				displayOptions: { show: { resource: ['webhook'] } },
 				options: [
-					{ name: 'Verify Signature', value: 'verify', action: 'Verify a webhook signature' },
+					{
+						name: 'Verify Signature',
+						value: 'verify',
+						action: 'Verify webhook signature',
+						description: 'Check the webhook signature and timestamp',
+					},
 				],
 				default: 'verify',
 			},
@@ -523,31 +486,27 @@ export class PoYo implements INodeType {
 			{
 				displayName: 'Maximum Age (Seconds)',
 				name: 'maxAgeSeconds',
+				required: true,
 				type: 'number',
 				displayOptions: { show: { resource: ['webhook'] } },
 				default: 300,
 				typeOptions: { minValue: 1, maxValue: 3600 },
 			},
+			...outputProperties,
 		],
 	};
-
 	methods = {
 		loadOptions: {
-			async getModels(this: ILoadOptionsFunctions): Promise<INodePropertyOptions[]> {
-				let inputMode = 'generic';
-				try {
-					inputMode = String(this.getCurrentNodeParameter('inputMode') || 'generic');
-				} catch {
-					// The parameter is absent for Model and Chat resources.
-				}
-				const models = await getCatalogModels(this, true, 1000);
-				return models
-					.filter((model) => modelMatchesMode(model, inputMode))
-					.map((model) => ({
-						name: `${String(model.title || model.model_id)} (${String(model.model_id)})`,
-						value: String(model.model_id),
-						description: String(model.description || ''),
-					}));
+			async getModels(this: ILoadOptionsFunctions) {
+				return await listModels(this);
+			},
+		},
+		listSearch: {
+			async searchModels(
+				this: ILoadOptionsFunctions,
+				filter?: string,
+			): Promise<INodeListSearchResult> {
+				return { results: await listModels(this, filter) };
 			},
 		},
 	};
@@ -560,63 +519,86 @@ export class PoYo implements INodeType {
 			try {
 				const resource = this.getNodeParameter('resource', itemIndex) as string;
 				const operation = this.getNodeParameter('operation', itemIndex) as string;
+				const addResult = (data: IDataObject) => {
+					const mode = this.isToolExecution?.()
+						? String(this.getNodeParameter('output', itemIndex, 'raw'))
+						: this.getNodeParameter('simplify', itemIndex, false)
+							? 'simplified'
+							: 'raw';
+					const fields =
+						mode === 'selected' ? (this.getNodeParameter('fields', itemIndex, []) as string[]) : [];
+					returnData.push({
+						json: projectOutput(data, mode, fields),
+						pairedItem: { item: itemIndex },
+					});
+				};
 
 				if (resource === 'account') {
 					const data = unwrapData(await requestWithRetry(this, 'GET', '/api/user/balance'));
-					returnData.push({ json: data, pairedItem: { item: itemIndex } });
+					addResult(data);
 					continue;
 				}
 
 				if (resource === 'models') {
 					if (operation === 'get') {
-						const model = this.getNodeParameter('model', itemIndex) as string;
+						const model = getModelId(this.getNodeParameter('model', itemIndex), resource);
 						const data = unwrapData(
-							await requestWithRetry(
-								this,
-								'GET',
-								`/v1/catalog/models/${encodeModelPath(model)}`,
-							),
+							await requestWithRetry(this, 'GET', `/v1/catalog/models/${encodeModelPath(model)}`),
 						);
-						returnData.push({ json: data, pairedItem: { item: itemIndex } });
+						addResult(data);
 					} else {
 						const returnAll = this.getNodeParameter('returnAll', itemIndex) as boolean;
-						const limit = returnAll
-							? 1000
-							: (this.getNodeParameter('limit', itemIndex) as number);
-						const query = this.getNodeParameter('query', itemIndex, '') as string;
-						const category = this.getNodeParameter('category', itemIndex, '') as string;
+						const limit = returnAll ? 100 : (this.getNodeParameter('limit', itemIndex) as number);
+						const filters = this.getNodeParameter('filters', itemIndex, {}) as IDataObject;
+						const query = String(filters.query ?? this.getNodeParameter('query', itemIndex, ''));
+						const category = String(
+							filters.category ?? this.getNodeParameter('category', itemIndex, ''),
+						);
 						const models = await getCatalogModels(this, returnAll, limit, query, category);
 						for (const model of models) {
-							returnData.push({ json: model, pairedItem: { item: itemIndex } });
+							addResult(model);
 						}
 					}
 					continue;
 				}
 
 				if (resource === 'jobs') {
+					const polling = operation === 'wait' || operation === 'runWait';
+					const interval = polling ? Number(this.getNodeParameter('pollInterval', itemIndex)) : 0;
+					const timeout = polling ? Number(this.getNodeParameter('timeoutSeconds', itemIndex)) : 0;
+					if (
+						polling &&
+						(!Number.isFinite(interval) ||
+							interval < 1 ||
+							interval > 60 ||
+							!Number.isFinite(timeout) ||
+							timeout < 1 ||
+							timeout > 86400)
+					) {
+						throw new NodeOperationError(
+							this.getNode(),
+							"Check 'Poll Interval (Seconds)' and 'Timeout (Seconds)'",
+							{
+								itemIndex,
+								description:
+									'Use an interval of 1 to 60 seconds and a timeout of 1 to 86400 seconds.',
+							},
+						);
+					}
 					if (operation === 'getStatus' || operation === 'wait') {
 						const taskId = this.getNodeParameter('taskId', itemIndex) as string;
-						const task =
+						const music =
+							this.getNodeParameter('resultEndpoint', itemIndex, 'standard') === 'music';
+						addResult(
 							operation === 'wait'
-								? await waitForTask(
-										this,
-										taskId,
-										this.getNodeParameter('pollInterval', itemIndex) as number,
-										this.getNodeParameter('timeoutSeconds', itemIndex) as number,
-									)
-								: unwrapData(
-										await requestWithRetry(
-											this,
-											'GET',
-											`/api/generate/status/${encodeURIComponent(taskId)}`,
-										),
-									);
-						returnData.push({ json: task, pairedItem: { item: itemIndex } });
+								? await waitForTask(this, taskId, music, interval, timeout)
+								: await getTask(this, taskId, music),
+						);
 						continue;
 					}
 
 					const mode = this.getNodeParameter('inputMode', itemIndex) as string;
-					const model = this.getNodeParameter('model', itemIndex) as string;
+					const model = getModelId(this.getNodeParameter('model', itemIndex), resource);
 					const input = buildGenerateInput({
 						inputJson: this.getNodeParameter('inputJson', itemIndex) as string,
 						mode,
@@ -624,10 +606,11 @@ export class PoYo implements INodeType {
 						mediaField: this.getNodeParameter('mediaField', itemIndex, '') as string,
 						mediaUrls: this.getNodeParameter('mediaUrls', itemIndex, '') as string,
 					});
+					validateInput(model, input);
 					const body: IDataObject = { model, input };
 					if (operation === 'submit') {
 						const callbackUrl = this.getNodeParameter('callbackUrl', itemIndex, '') as string;
-						if (callbackUrl) body.callback_url = callbackUrl;
+						if (callbackUrl) body.callback_url = validateUrl(callbackUrl, 'Callback URL');
 					}
 					const configuredKey = this.getNodeParameter('idempotencyKey', itemIndex, '') as string;
 					const idempotencyKey = configuredKey || randomUUID();
@@ -637,23 +620,23 @@ export class PoYo implements INodeType {
 							headers: { 'Idempotency-Key': idempotencyKey },
 						}),
 					);
+					const taskId = String(submitted.task_id || '');
+					if (!taskId)
+						throw new NodeOperationError(
+							this.getNode(),
+							'PoYo returned no task ID. Check task history before submitting again',
+						);
 					if (operation === 'runWait') {
-						const taskId = String(submitted.task_id || '');
-						if (!taskId) {
-							throw new NodeOperationError(
-								this.getNode(),
-								'PoYo submit response did not include task_id',
-							);
-						}
 						const completed = await waitForTask(
 							this,
 							taskId,
-							this.getNodeParameter('pollInterval', itemIndex) as number,
-							this.getNodeParameter('timeoutSeconds', itemIndex) as number,
+							sunoModels.has(model),
+							interval,
+							timeout,
 						);
-						returnData.push({ json: completed, pairedItem: { item: itemIndex } });
+						addResult(completed);
 					} else {
-						returnData.push({ json: submitted, pairedItem: { item: itemIndex } });
+						addResult(submitted);
 					}
 					continue;
 				}
@@ -680,12 +663,9 @@ export class PoYo implements INodeType {
 						returnData.push({ json: data, pairedItem: { item: itemIndex } });
 					} else {
 						const fileUrl = this.getNodeParameter('fileUrl', itemIndex) as string;
-						const outputField = this.getNodeParameter(
-							'outputBinaryProperty',
-							itemIndex,
-						) as string;
+						const outputField = this.getNodeParameter('outputBinaryProperty', itemIndex) as string;
 						const fileName = this.getNodeParameter('fileName', itemIndex) as string;
-						const buffer = await downloadPublicFile(this, fileUrl);
+						const buffer = await downloadPublicFile(this, validateUrl(fileUrl, 'File URL'));
 						const prepared = await this.helpers.prepareBinaryData(buffer, fileName);
 						returnData.push({
 							json: { file_url: fileUrl },
@@ -697,25 +677,15 @@ export class PoYo implements INodeType {
 				}
 
 				if (resource === 'chat') {
-					const model = this.getNodeParameter('model', itemIndex) as string;
+					const model = getModelId(this.getNodeParameter('model', itemIndex), resource);
 					const protocol = this.getNodeParameter('protocol', itemIndex) as string;
 					const body = parseJsonObject(
 						this.getNodeParameter('chatInputJson', itemIndex) as string,
 						'Request JSON',
 					);
-					body.model = model;
-					body.stream = false;
-					const paths: Record<string, string> = {
-						'openai-chat': '/v1/chat/completions',
-						'openai-responses': '/v1/responses',
-						anthropic: '/v1/messages',
-						gemini: `/v1beta/models/${encodeURIComponent(model)}:generateContent`,
-					};
-					const data = await requestWithRetry(this, 'POST', paths[protocol], {
-						body,
-						headers: { 'Idempotency-Key': randomUUID() },
-					});
-					returnData.push({ json: data as IDataObject, pairedItem: { item: itemIndex } });
+					const request = buildChatRequest(model, protocol, body);
+					const data = await requestWithRetry(this, 'POST', request.path, { body: request.body });
+					addResult(data as IDataObject);
 					continue;
 				}
 
@@ -734,6 +704,11 @@ export class PoYo implements INodeType {
 						throw new NodeOperationError(
 							this.getNode(),
 							'Invalid or expired PoYo webhook signature',
+							{
+								itemIndex,
+								description:
+									"Check 'Webhook Secret', both signature headers and the clock on the receiver.",
+							},
 						);
 					}
 					returnData.push({
@@ -749,7 +724,25 @@ export class PoYo implements INodeType {
 					});
 					continue;
 				}
-				throw new NodeOperationError(this.getNode(), error as Error, { itemIndex });
+				if (error instanceof NodeApiError) {
+					throw new NodeApiError(
+						this.getNode(),
+						{ message: error.message },
+						{
+							itemIndex,
+							message: error.message,
+							description: error.description ?? undefined,
+							httpCode: error.httpCode ?? undefined,
+						},
+					);
+				}
+				if (error instanceof NodeOperationError) error.context.itemIndex = itemIndex;
+				throw new NodeOperationError(this.getNode(), error as Error, {
+					itemIndex,
+					description: error?.message?.endsWith('must be a JSON object')
+						? 'Use braces around the fields. Remove any surrounding array or code block.'
+						: undefined,
+				});
 			}
 		}
 

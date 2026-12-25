@@ -55,6 +55,36 @@ export class PoYoApi implements ICredentialType {
 	};
 
 	test: ICredentialTestRequest = {
+		rules: [
+			{
+				type: 'responseSuccessBody',
+				properties: {
+					key: 'code',
+					value: 500,
+					message: 'PoYo could not check the balance. Try again later.',
+				},
+			},
+			{
+				type: 'responseSuccessBody',
+				properties: { key: 'code', value: 401, message: 'Check the PoYo API key.' },
+			},
+			{
+				type: 'responseSuccessBody',
+				properties: {
+					key: 'code',
+					value: 403,
+					message: 'Check the API key permissions and IP restrictions.',
+				},
+			},
+			{
+				type: 'responseSuccessBody',
+				properties: {
+					key: 'code',
+					value: 429,
+					message: 'Wait before testing the PoYo API key again.',
+				},
+			},
+		],
 		request: {
 			baseURL: '={{$credentials?.baseUrl}}',
 			url: '/api/user/balance',
